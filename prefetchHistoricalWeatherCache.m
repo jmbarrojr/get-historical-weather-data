@@ -4,7 +4,8 @@ function prefetchHistoricalWeatherCache(yearsBack)
 %   prefetchHistoricalWeatherCache()
 %   prefetchHistoricalWeatherCache(yearsBack)
 %
-% Default yearsBack = 8.
+% Default yearsBack = 8. Only missing days and old provisional days are
+% requested, so later calls are quick.
 
 if nargin < 1
     yearsBack = 8;
@@ -14,14 +15,12 @@ if ~isscalar(yearsBack) || yearsBack <= 0
     error('yearsBack must be a positive scalar')
 end
 
-endDate = dateshift(datetime('yesterday'), 'start', 'day');
+endDate = dateshift(datetime('now',TimeZone='Asia/Tokyo'),'start','day') - caldays(1);
 startDate = endDate - calyears(yearsBack);
 
 try
-    [~,~,Tmean,SLP,~] = getHistoricalWeatherData([startDate, endDate]);
-    if isempty(Tmean) || isempty(SLP)
-        warning('Weather cache prefetch did not return data (cache/API unavailable)')
-    end
+    % Days without data are reported by getHistoricalWeatherData.
+    getHistoricalWeatherData([startDate, endDate]);
 catch ME
     warning('Weather cache prefetch failed: %s', ME.message)
 end
