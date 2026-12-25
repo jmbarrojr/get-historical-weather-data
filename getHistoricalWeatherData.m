@@ -1,231 +1,75 @@
-function [Tmin,Tmax,Tmean,seaLevelPressure,stationPressure] = getHistoricalWeatherData(Date)
-% This function gets historical weather data from the Open-Meteo Archive API
+function [Tmin,Tmax,Tmean,seaLevelPressure,stationPressure,Info] = getHistoricalWeatherData(Date,varargin)
+%GETHISTORICALWEATHERDATA Daily outdoor weather from the Open-Meteo archive.
 %
-% [Tmin,Tmax,Tmean,seaLevelPressure,stationPressure] = getHistoricalWeatherData(Date)
+%   [Tmin,Tmax,Tmean,seaLevelPressure,stationPressure] = getHistoricalWeatherData(Date)
+%   [...,Info] = getHistoricalWeatherData(Date,Name=Value)
 %
-% INPUT = MATLAB datetime datatype (eg: Date = datetime('today'));
-%         You can also add a start and end date
-%         (eg: Date = [datetime('2020-05-30') datetime('2021-05-30')])
+% INPUT
+%   Date - one datetime, or a start and an end datetime
+%          (eg: Date = [datetime('2020-05-30') datetime('2021-05-30')]).
+%          A datetime with a time zone is converted to the local day of the
+%          site; one without a time zone is taken as site time.
 %
-% This is a simple, proof-of-concept to easily fetch weather data in MATLAB.
-% The API returns JSON, which MATLAB conveniently unpacks into a struct
-% datatype, making it easy to handle the data.
+% OUTPUTS, one row per day
+%   Tmin, Tmax, Tmean - outdoor air temperature [degC]
+%   seaLevelPressure  - daily mean pressure at sea level [Pa]
+%   stationPressure   - daily mean pressure at Info.Elevation [Pa]
+%   Info - struct: DataType, Latitude, Longitude, Elevation [m], TimeZone,
+%          Model, and the table Days with the Source, IsProvisional and
+%          FetchedAt (UTC) of each day
 %
-% For this code, it fetches daily weather data (temperature and pressure)
-% for Okinawa, Japan (lat: 26.3358, lon: 127.8014) using the Open-Meteo
-% Archive API. For more information on the API, visit
-% <https://open-meteo.com/en/docs/historical-weather-api>
+% These are model values for outdoors, not laboratory measurements. Use a
+% logged value when there is one, and never use the outdoor temperature as
+% the fluid temperature.
 %
-% It should be easy to modify the code to suit other locations and variables.
-% For more information, visit the Open-Meteo documentation at
-% <https://open-meteo.com/en/docs>
+% The values come from ERA5. Recent days that ERA5 does not cover yet come
+% from ECMWF IFS and are marked provisional; today's value includes forecast
+% hours. Provisional days are requested again until ERA5 has them. Days
+% without data are NaN, with a warning.
+%
+% The default site is the OIST-TC laboratory. For another site or model, see
+% the names in private/weatherSettings.m, for example
+%   getHistoricalWeatherData(Date,Latitude=43.06,Longitude=141.35, ...
+%       Elevation=17)
 %
 % Julio Barros - 2021
+%
+% see also: getHistoricalWeatherAtTime, prefetchHistoricalWeatherCache
 
-[dateStart, dateEnd, requestedDates] = normalizeDateInput(Date);
-cacheFile = getWeatherCacheFilePath();
+settings = weatherSettings(varargin{:});
 
-cache = loadWeatherCache(cacheFile);
-[hasAllDates, Tmin, Tmax, Tmean, seaLevelPressure, stationPressure] = ...
-    getFromCache(cache, requestedDates);
-
-if hasAllDates
-    return
-end
-
-WeatherData = getWeatherDataFromService([dateStart, dateEnd]);
-if isempty(WeatherData)
-    Tmin = []; Tmax = []; Tmean = [];
-    seaLevelPressure = []; stationPressure = [];
-    return
-end
-
-[apiDates, Tmin_all, Tmax_all, Tmean_all, SLP_all, STP_all] = parseWeatherData(WeatherData);
-cache = mergeWeatherCache(cache, apiDates, Tmin_all, Tmax_all, Tmean_all, SLP_all, STP_all);
-saveWeatherCache(cacheFile, cache);
-
-[hasAllDates, Tmin, Tmax, Tmean, seaLevelPressure, stationPressure] = ...
-    getFromCache(cache, requestedDates);
-
-if ~hasAllDates
-    Tmin = []; Tmax = []; Tmean = [];
-    seaLevelPressure = []; stationPressure = [];
-end
-end
-
-function WeatherData = getWeatherDataFromService(Date)
-YYYY = num2str(year(Date(1)));
-MM = num2str(month(Date(1)),'%02d');
-DD = num2str(day(Date(1)),'%02d');
-startDate = [YYYY '-' MM '-' DD];
-endDate = startDate;
-if numel(Date) > 1
-    YYYY = num2str(year(Date(2)));
-    MM = num2str(month(Date(2)),'%02d');
-    DD = num2str(day(Date(2)),'%02d');
-    endDate = [YYYY '-' MM '-' DD];
-end
-
-% For the current implementation, we will fetch data for Okinawa, Japan.
-% The API endpoint and parameters are constructed according to the API documentation.
-STATION_LATITUDE = 26.3358;
-STATION_LONGITUDE = 127.8014;
-url_archive = "https://archive-api.open-meteo.com/v1/archive";
-params = "?latitude=" + STATION_LATITUDE + ...
-	     "&longitude=" + STATION_LONGITUDE + ...
-         "&start_date=" + startDate + ...
-         "&end_date=" + endDate +...
-	     "&daily=temperature_2m_mean,temperature_2m_max,temperature_2m_min," + ...
-         "pressure_msl_mean,surface_pressure_mean" + ...
-	     "&timezone=auto";
-url = url_archive + params;
-try
-    opts = weboptions('Timeout', 12);
-    out = webread(url, opts);
-    WeatherData.DATE = string(out.daily.time);
-    WeatherData.TEMP = out.daily.temperature_2m_mean;
-    WeatherData.MIN = out.daily.temperature_2m_min;
-    WeatherData.MAX = out.daily.temperature_2m_max;
-    WeatherData.SLP = out.daily.pressure_msl_mean;
-    WeatherData.STP = out.daily.surface_pressure_mean;
-catch ME
-    warning('Failed to fetch weather data from service: %s', ME.message);
-    WeatherData = [];
-end
-end
-
-function [dateStart, dateEnd, requestedDates] = normalizeDateInput(Date)
-if ~isa(Date, 'datetime')
+if ~isa(Date,'datetime')
     error('Date input must be datetime')
 end
-
-if numel(Date) > 2
+if isempty(Date) || numel(Date) > 2 || any(isnat(Date))
     error('Date input can only have one or two datetime values')
 end
-
-dateStart = dateshift(Date(1), 'start', 'day');
-dateEnd = dateStart;
-if numel(Date) == 2
-    dateEnd = dateshift(Date(2), 'start', 'day');
+if ~isempty(Date.TimeZone)
+    Date.TimeZone = settings.TimeZone;
+    Date.TimeZone = '';
 end
+Date = dateshift(sort(Date),'start','day');
+requestedDates = (Date(1):caldays(1):Date(end))';
 
-if dateEnd < dateStart
-    tempDate = dateStart;
-    dateStart = dateEnd;
-    dateEnd = tempDate;
-end
+rows = getWeatherRows(requestedDates,"daily",settings);
 
-requestedDates = (dateStart:caldays(1):dateEnd)';
-end
+Tmin = rows.Tmin;
+Tmax = rows.Tmax;
+Tmean = rows.Tmean;
+seaLevelPressure = rows.SeaLevelPressure;
+stationPressure = rows.StationPressure;
+Info = struct( ...
+    DataType="outdoor weather model, daily values (not a laboratory measurement)", ...
+    Latitude=settings.Latitude,Longitude=settings.Longitude, ...
+    Elevation=settings.Elevation,TimeZone=settings.TimeZone, ...
+    Model=settings.Model, ...
+    Days=rows(:,["Time","Source","IsProvisional","FetchedAt"]));
 
-function cacheFile = getWeatherCacheFilePath()
-cacheDir = fileparts(mfilename('fullpath'));
-cacheFile = fullfile(cacheDir, 'weather_cache.mat');
-end
-
-function cache = loadWeatherCache(cacheFile)
-cache = struct('Date', datetime.empty(0,1), ...
-               'Tmin', double.empty(0,1), 'Tmax', double.empty(0,1), 'Tmean', double.empty(0,1), ...
-               'SeaLevelPressure', double.empty(0,1), 'StationPressure', double.empty(0,1));
-
-if ~exist(cacheFile, 'file')
-    return
-end
-
-S = load(cacheFile);
-if ~isfield(S, 'cache')
-    return
-end
-
-requiredFields = {'Date','Tmin','Tmax','Tmean','SeaLevelPressure','StationPressure'};
-for i = 1:numel(requiredFields)
-    if ~isfield(S.cache, requiredFields{i})
-        return
-    end
-end
-
-cache = S.cache;
-if ~isa(cache.Date, 'datetime')
-    cache.Date = datetime(cache.Date, 'ConvertFrom', 'datenum');
-end
-cache.Date = dateshift(cache.Date, 'start', 'day');
-end
-
-function [isComplete, Tmin, Tmax, Tmean, seaLevelPressure, stationPressure] = getFromCache(cache, requestedDates)
-Tmin = [];
-Tmax = [];
-Tmean = [];
-seaLevelPressure = [];
-stationPressure = [];
-
-if isempty(cache.Date)
-    isComplete = false;
-    return
-end
-
-[isMember, idx] = ismember(requestedDates, cache.Date);
-isComplete = all(isMember);
-if ~isComplete
-    return
-end
-
-Tmin = cache.Tmin(idx);
-Tmax = cache.Tmax(idx);
-Tmean = cache.Tmean(idx);
-seaLevelPressure = cache.SeaLevelPressure(idx);
-stationPressure = cache.StationPressure(idx);
-end
-
-function [apiDates, Tmin, Tmax, Tmean, seaLevelPressure, stationPressure] = parseWeatherData(WeatherData)
-if isempty(WeatherData)
-    apiDates = datetime.empty(0,1);
-    Tmin = []; Tmax = []; Tmean = [];
-    seaLevelPressure = []; stationPressure = [];
-    return
-end
-
-dateStrings = WeatherData.DATE;
-apiDates = datetime(dateStrings, 'InputFormat', 'yyyy-MM-dd');
-
-Tmean = [WeatherData.TEMP];
-Tmin = [WeatherData.MIN];
-Tmax = [WeatherData.MAX];
-seaLevelPressure = [WeatherData.SLP];
-stationPressure = [WeatherData.STP];
-
-seaLevelPressure = seaLevelPressure * 100; %[Pa]
-stationPressure = stationPressure * 100; %[Pa]
-end
-
-function cache = mergeWeatherCache(cache, apiDates, Tmin, Tmax, Tmean, seaLevelPressure, stationPressure)
-if isempty(apiDates)
-    return
-end
-
-newRows = table(apiDates(:), Tmin(:), Tmax(:), Tmean(:), seaLevelPressure(:), stationPressure(:), ...
-    'VariableNames', {'Date','Tmin','Tmax','Tmean','SeaLevelPressure','StationPressure'});
-
-oldRows = table(cache.Date(:), cache.Tmin(:), cache.Tmax(:), cache.Tmean(:), ...
-    cache.SeaLevelPressure(:), cache.StationPressure(:), ...
-    'VariableNames', {'Date','Tmin','Tmax','Tmean','SeaLevelPressure','StationPressure'});
-
-allRows = [oldRows; newRows];
-[~, uniqueIdx] = unique(allRows.Date, 'last');
-allRows = allRows(sort(uniqueIdx), :);
-allRows = sortrows(allRows, 'Date');
-
-cache.Date = allRows.Date;
-cache.Tmin = allRows.Tmin;
-cache.Tmax = allRows.Tmax;
-cache.Tmean = allRows.Tmean;
-cache.SeaLevelPressure = allRows.SeaLevelPressure;
-cache.StationPressure = allRows.StationPressure;
-end
-
-function saveWeatherCache(cacheFile, cache)
-try
-    save(cacheFile, 'cache');
-catch ME
-    warning('Failed to save weather cache: %s', ME.message);
+missingDates = requestedDates(isnan(seaLevelPressure));
+if ~isempty(missingDates)
+    warning('getHistoricalWeatherData:Unavailable', ...
+        'No weather data for %d of %d days (%s to %s); returning NaN.', ...
+        numel(missingDates),numel(requestedDates), ...
+        string(missingDates(1),"yyyy-MM-dd"),string(missingDates(end),"yyyy-MM-dd"))
 end
 end
